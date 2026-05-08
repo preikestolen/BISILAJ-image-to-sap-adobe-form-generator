@@ -1,0 +1,5 @@
+{
+  "name": "SAP Adobe Form XML Generator",
+  "description": "Generate SAP Adobe Form Interface and Layout XML files from screenshots and binding definitions.",
+  "requestFramePermissions": []
+}
