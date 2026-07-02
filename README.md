@@ -51,4 +51,4 @@ npm run preview
 - Lucide React (Icons)
 
 ## Application Link
-https://sap-adobe-form-xml-generator-78105541641.us-west1.run.app/
+https://sap-adobe-form-xml-generator-78105541641.us-west1.run.app
