@@ -1,5 +1,5 @@
 ---
-name: generate-adobe-form
+name: design-adobe-form
 description: Generate interface and the layout design for Adobe Form.
 ---
 
@@ -171,86 +171,69 @@ this step is MANDATORY and must be completed before Step 2:
 ImageAnalyze(source="<uploaded_image>")
 ```
 
-#### Page Dimensions and Orientation
-- Detect page orientation (portrait/landscape) from image proportions
-- Estimate paper size (A4, A5, label format) from context clues
-- Note any margin/border visible around the content area
+ImageAnalyze now returns **structured JSON** with the following shape:
 
-#### Section Extraction (do for EVERY visible section)
-For each distinct box, rectangle, or grouped area in the image, extract:
+```json
+{
+  "page": { "orientation": "portrait|landscape", "size": "A4|...", "widthMm": 210, "heightMm": 297 },
+  "fields": [
+    { "name": "SSCC_BARKOD", "label": "SSCC", "type": "barcode", "bindingPath": "$record.IS_PRINT.SSCC_BARKOD",
+      "position": { "x": "5%", "y": "10%", "width": "60%", "height": "15%" },
+      "barcodeType": "GS1-128", "unresolved": false },
+    { "name": "UNNAMED", "label": "", "type": "text",
+      "position": { "x": "65%", "y": "10%", "width": "30%", "height": "15%" },
+      "unresolved": true }
+  ],
+  "sections": [ ... ]
+}
 ```
-Section N:
-  Position:     top-left / top-center / top-right / center / bottom
-  Dimensions:   approximate width % of page, height % of page
-  Border:       yes/no, single/double line
-  Content type: barcode / text fields / table / image / static text
-  Fields inside: list every label and value field visible
-  Layout:       fields side by side / stacked / table columns
+
+**MANDATORY RULE — Unnamed Box Clarification:**
+
+After ImageAnalyze() returns, check every item in the `fields` array for `"unresolved": true`.
+
+If ANY unnamed boxes are detected, **STOP** and output:
+
 ```
+I detected [N] unnamed section(s) in the image at the following positions:
+- Section at position (x: ~30%, y: ~45%): no field name visible
+...
+Please provide the ABAP field name for each section before I proceed.
+```
+
+**Do NOT continue to Step 2 until all unresolved fields are named by the user.**
+
+Once the user provides field names, merge them into the fields array (replace `"UNNAMED"` with the actual ABAP field name and set `"unresolved": false`).
+
+#### Page Dimensions and Orientation
+- Detected automatically in the JSON `page` object
+- Use for subform coordinate calculations in Step 4
+
+#### Section Extraction
+- All sections are in the `sections` array with position, border, and field name references
+- Each field in `fields` has an estimated position in % or mm
 
 #### Barcode Detection
-- Identify every barcode object in the image
-- Note position relative to page (top/middle/bottom, left/center/right)
-- Estimate barcode type from visual appearance:
-  - Linear narrow bars → Code128 or GS1-128
-  - Linear with variable width bars → EAN/UPC
-  - Square matrix pattern → DataMatrix or QR Code
-- Note if human-readable text appears below the barcode
-- Note the field name/label written next to or inside the barcode box
-
-#### Table/Line Item Detection
-- Count number of visible columns in any table section
-- Extract column header labels
-- Note if subtotal or total rows are visible at bottom
-- Estimate number of visible data rows (determines min height of subform)
-
-#### Label/Logo Detection
-- Note position of any company logo or image placeholder
-- Estimate dimensions relative to header section
-- Note if it is static (always same image) or dynamic (per-document)
-
-#### Typography Hints
-- Identify sections with larger/bolder text (likely headers or titles)
-- Identify sections with smaller text (likely detail fields or footers)
-- Note any ALL CAPS text (usually static labels, not data values)
+- Barcode fields have `"type": "barcode"` and `"barcodeType"` set
+- Use `barcodeType` to set the correct barcode object type in LiveCycle Designer
 
 #### Output of Image Analysis
-Before proceeding to Step 2, produce a structured layout map:
+Before proceeding to Step 2, confirm the structured field list with the user:
 
 ```
-EXAMPLE IMAGE LAYOUT MAP for <form_name>:
+Detected [N] fields in the form image:
+1. [FIELD_NAME] — [type] at [position]
+2. ...
 
-Page: A4 Portrait (estimated)
-Sections detected: N
-
-Section 1 — [TOP FULL WIDTH] Header
-  Border: yes
-  Contents: Logo (left) + Form title text (center/right)
-  Fields: [company_logo IMAGE], [form_title STATIC TEXT]
-
-Section 2 — [TOP LEFT 60%] SSCC Barcode
-  Border: yes
-  Contents: GS1-128 barcode + human readable text below
-  Fields: [SSCC_BARKOD → barcode], [SSCC_TEXT → text below]
-
-Section 3 — [TOP RIGHT 40%] Document Info
-  Border: yes
-  Contents: 3 label-value pairs stacked
-  Fields: [Plant label + PLANT value], 
-          [Supplier label + SUPPLIER value],
-          [Date label + ETKTYRTTRH value]
-
-... continue for all detected sections ...
+[If any unresolved]: I need ABAP field names for [N] unnamed section(s) before proceeding.
 ```
 
-> This layout map is an example and it will be the direct input for Step 4c subform hierarchy generation with the real user provided data.
-> Every section in the map must appear as a corresponding subform in the layout.
+> The structured JSON output from ImageAnalyze is the direct input for FormWrite() in Step 4.
+> Every resolved field will be used to generate the XDP template embedded in the SAP form layout.
 
 If a field label in the image cannot be matched to any field in the print structure:
-- Mark it as [UNRESOLVED: "<label text from image>"] in the layout map
-- Do NOT skip or remove the section
-- After completing the full layout map, list all unresolved fields 
-  and ask the user for clarification BEFORE proceeding to Step 2
+- The field is already marked as `"unresolved": true` by ImageAnalyze
+- List all unresolved fields and ask the user for clarification BEFORE proceeding to Step 2
 - Only proceed to Step 2 after all unresolved fields are either 
   mapped to a structure field or explicitly confirmed as static text
 
@@ -453,6 +436,215 @@ Key things to verify:
 Structure definition below is an example, you need to define a structure according to the user inputs.
 
 Generate the complete Adobe Form implementation following this structure:
+
+### 4a-AUTO. Automated SAP Upload via ARC-1 MCP Tools (On-Premise)
+
+ARC-1 supports two generations of Adobe Form objects via different ADT endpoints. Detect which is
+available on the system and use the appropriate path. **There is no `FormWrite` tool** — use
+`SAPWrite` and direct ADT calls as described below.
+
+---
+
+#### Generation Detection
+
+| Object Type | ADT Path | SAP_BASIS | ARC-1 Type Code |
+|---|---|---|---|
+| **New AFF-based** (SFPF/5F) | `/sap/bc/adt/formobjects/sfpf5f/` | Any (8.16+ preferred) | `SFPF` |
+| **Classic SFP** (SFPF/5F old) | `/sap/bc/adt/vit/wb/object_type/sfpf5f/` | Any | GUI only (SFP tcode) |
+| **Classic Interface** (SFPI/5I) | `/sap/bc/adt/vit/wb/object_type/sfpi5i/` | Any | GUI only (SFP tcode) |
+
+Check if the new AFF endpoint exists:
+```
+SAPRead(type="SFPF", name="<existing_form>")   → 200 = AFF available, use SAPWrite SFPF
+```
+If 404, fall back to Step 4b (SFP GUI) for the classic approach.
+
+---
+
+#### AFF-Based Form Creation (SFPF type — preferred when available)
+
+The AFF form object stores only metadata JSON in its `source/main`. The actual XDP layout is
+uploaded separately via a stateful ADT session after the object is created.
+
+**Step 1 — Create the form metadata object:**
+```
+SAPWrite(
+  action="create",
+  type="SFPF",
+  name="<Z...>_AF_<NAME>",
+  package="<PKG>",
+  transport="<TR>",
+  description="<description>",
+  source=JSON.stringify({
+    formatVersion: "1",
+    header: { description: "<description>", originalLanguage: "en" },
+    generalInformation: {}
+  })
+)
+```
+
+**Step 2 — Write the XDP layout** (via direct ADT stateful session POST/PUT):
+
+The XDP template is an XML document (`application/vnd.adobe.xdp+xml`) uploaded via:
+```
+POST  <form_url>?_action=LOCK&accessMode=MODIFY   → get lockHandle
+PUT   <form_url>?_action=upload&lockHandle=<h>&corrNr=<tr>   → upload XDP (try multipart/form-data or octet-stream)
+DELETE <form_url>?lockHandle=<h>&corrNr=<tr>       → unlock
+```
+
+**CRITICAL — Stale lock pitfall:** If any session terminates without unlocking (e.g. error in
+PUT), the SAP ENQUEUE lock persists and blocks all further edits. Solution: run **SM12** in SAP
+GUI, find the lock for the object name, delete it. Then retry from Step 2.
+
+The `SAPWrite(action="update", type="SFPF")` call handles the lock/unlock cycle correctly when
+the `formobjects` unlock fix is in `server-driven.ts` (DELETE with corrNr, not _action=UNLOCK).
+
+**Step 3 — Activate:**
+```
+SAPActivate(action="activate", objects=[{type:"SFPF", name:"<Z...>_AF_<NAME>"}])
+```
+
+---
+
+#### XDP Template Structure
+
+The XDP must follow XFA 3.3 schema. Key structural rules for ARC-1-generated forms:
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<?xfa generator="AdobeLiveCycleDesigner_V11.0.9.20240701.1.52_SAP" APIVersion="3.6.24183.0"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
+  <template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+    <subform layout="tb" locale="en_US" name="data" restoreState="auto">
+      <pageSet>
+        <pageArea id="Page1" name="Page1">
+          <contentArea h="277mm" w="190mm" x="10mm" y="10mm"/>
+          <medium long="297mm" short="210mm" stock="a4"/>
+        </pageArea>
+      </pageSet>
+      <!-- ALL content subforms go here, inside the root data subform -->
+      <!-- Page-breaking tables MUST use layout="table" with occur min=0, max=-1 -->
+      <!-- Flowed subforms: layout="tb" or layout="lr-tb" -->
+    </subform>
+  </template>
+  <config xmlns="http://www.xfa.org/schema/xci/3.0/">
+    <agent name="designer"><destination>pdf</destination></agent>
+  </config>
+  <!-- Data description for binding — maps ABAP parameter names to XFA nodes -->
+  <xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+    <xfa:data xfa:dataNode="dataGroup"/>
+    <dd:dataDescription xmlns:dd="http://ns.adobe.com/data-description/" dd:name="data">
+      <data>
+        <IS_HEADER>
+          <FIELD1/><FIELD2/>...
+        </IS_HEADER>
+        <IT_ITEMS dd:minOccur="0">
+          <DATA dd:maxOccur="-1">
+            <COL1/><COL2/>...
+          </DATA>
+        </IT_ITEMS>
+      </data>
+    </dd:dataDescription>
+  </xfa:datasets>
+</xdp:xdp>
+```
+
+**Binding paths in XDP fields:**
+- Structure field: `<bind match="dataRef" ref="$.IS_HEADER.FIELD_NAME"/>`
+- Table column: `<bind match="dataRef" ref="$.COL_NAME"/>` (inside a repeating subform bound to `$.IT_TABLE`)
+- Table row subform: `<bind match="dataRef" ref="$.DATA[*]"/>`
+
+**Page-break table pattern (allow page break = ON):**
+```xml
+<subform layout="table" name="sf_items" w="190mm" occur="*">
+  <bind match="dataRef" ref="$.IT_ITEMS"/>
+  <subform id="ovfl_leader" layout="row" name="ovfl_leader" w="190mm">
+    <!-- header columns as <draw> elements -->
+    <assist role="TH"/>
+    <occur max="-1"/>
+    <bind match="none"/>
+  </subform>
+  <subform layout="row" name="DATA_ROW" w="190mm">
+    <!-- data columns as <field> elements -->
+    <assist role="TR"/>
+    <occur max="-1"/>
+    <bind match="dataRef" ref="$.DATA[*]"/>
+  </subform>
+  <occur min="0"/>
+  <keep intact="none"/>
+  <overflow leader="ovfl_leader"/>
+</subform>
+```
+
+**Flowed parent rule:** To make a subform flowed (`layout="tb"`), ALL its parent subforms must
+also be flowed. A positioned subform inside a flowed parent breaks the flow and anchors at fixed
+coordinates.
+
+---
+
+#### Interface for the SFPF AFF Form
+
+The AFF SFPF form does **not** have a separate interface object (unlike the classic SFP approach).
+The data binding is declared entirely inside the XDP `<xfa:datasets>` section. The ABAP print
+program passes data via the generated FM call:
+
+```abap
+CALL FUNCTION lv_fm_name
+  EXPORTING
+    /1bcdwb/docparams = lv_docparams
+    is_header         = ls_form_data-header   " name must match xfa:datasets IS_HEADER
+    it_items          = ls_form_data-items    " name must match xfa:datasets IT_ITEMS
+    it_brokers        = ls_form_data-brokers  " etc.
+```
+
+The parameter names in the ABAP call **must exactly match** the top-level node names in the XDP
+`<dd:dataDescription>` section (case-insensitive on SAP side, but use uppercase to be safe).
+
+---
+
+#### Classic SFP Form (SFPF/5F old — no formobjects ADT endpoint)
+
+If `SAPRead(type="SFPF")` returns 404, the system uses the classic SFP ADT path. Classic forms
+require a **separate interface object (SFPI/5I)** created via SFP transaction in SAP GUI. The
+full XFAC + XFON XML can be written programmatically (used by `abap-adt-app`):
+
+| Object | Create POST endpoint | PUT Content-Type |
+|---|---|---|
+| XFAC (interface) | `/sap/bc/adt/fp/interfaces?corrNr=<tr>` | `application/vnd.sap.adt.fp.interfaces.v1+xml` |
+| XFON (form layout) | `/sap/bc/adt/fp/forms?corrNr=<tr>` | `application/vnd.sap.adt.fp.forms.v1+xml` |
+
+Create body for XFAC:
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<sfpi:interface xmlns:sfpi="http://www.sap.com/adt/fp/interfaces"
+    xmlns:adtcore="http://www.sap.com/adt/core"
+    adtcore:name="ZSD005_IF_LOADING_INVOICE"
+    adtcore:type="SFPI/IF"
+    adtcore:description="<desc>"
+    adtcore:masterLanguage="EN">
+  <adtcore:packageRef adtcore:name="<PKG>"/>
+</sfpi:interface>
+```
+
+Create body for XFON (must reference the interface name):
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<sfpf:form xmlns:sfpf="http://www.sap.com/adt/fp/forms"
+    xmlns:adtcore="http://www.sap.com/adt/core"
+    adtcore:name="ZSD005_AF_LOADING_INVOICE"
+    adtcore:type="SFPF/F"
+    adtcore:description="<desc>"
+    adtcore:masterLanguage="EN">
+  <adtcore:packageRef adtcore:name="<PKG>"/>
+  <sfpf:interfaceName>ZSD005_IF_LOADING_INVOICE</sfpf:interfaceName>
+</sfpf:form>
+```
+
+The full XFON PUT body is the complete `<asx:abap>` XML with a base64-encoded XDP in the
+`<LAYOUT>` element, generated by `generateFormXml()` in `adobeFormService.ts`.
+
+> **Note:** `/sap/bc/adt/fp/interfaces` and `/sap/bc/adt/fp/forms` may return 404 on systems
+> that have migrated to the AFF-based `formobjects` endpoint. Always probe first.
 
 ### 4a. ABAP Interface Structure Definition (SE11)
 
@@ -836,17 +1028,13 @@ ENDFUNCTION.
   requires a different configuration and is not covered here
 - **No Adobe Sign integration**: Digital signature workflow via Adobe Sign is a separate 
   BTP service integration not covered by this skill
-- **No automatic layout pixel positioning**: This skill proposes the layout structure and 
-  binding — exact pixel coordinates, font sizes, and visual refinements must be done 
-  manually in Adobe LiveCycle Designer by the developer
 - **No image-to-pixel-perfect reproduction**: When an image is provided, this skill 
   replicates the logical structure, section grouping, field placement, and binding — 
   exact millimeter positioning, precise font point sizes, and color values must still 
   be fine-tuned manually in Adobe LiveCycle Designer after the initial layout is generated
-- **No automatic image field name resolution**: If the image contains field names or 
-  abbreviations not present in the provided technical specification or print structure, 
-  the skill will flag them as unresolved and ask the developer for clarification — 
-  it will not guess field mappings for unknown labels
+- **Unnamed boxes are detected and flagged**: If the image contains boxes with no visible 
+  field name, ImageAnalyze marks them as unresolved — user must provide ABAP field names 
+  for all unresolved sections before generation proceeds
 - **No migration from Smart Forms to Adobe Forms**: Converting existing Smart Forms 
   to Adobe Forms requires manual redesign — no automated migration is supported
 
